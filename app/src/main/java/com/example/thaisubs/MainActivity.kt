@@ -9,17 +9,20 @@ import android.net.Uri
 import android.os.Build
 import android.os.Bundle
 import android.provider.Settings
-import android.text.InputType
+import android.view.View
 import android.view.ViewGroup
 import android.widget.Button
 import android.widget.EditText
 import android.widget.LinearLayout
+import android.widget.RadioButton
+import android.widget.RadioGroup
 import android.widget.TextView
 import android.widget.Toast
 
 class MainActivity : Activity() {
-    private lateinit var keyInput: EditText
     private lateinit var langInput: EditText
+    private lateinit var rBase: RadioButton
+    private lateinit var rSmall: RadioButton
     private val prefs by lazy { getSharedPreferences("cfg", MODE_PRIVATE) }
 
     override fun onCreate(savedInstanceState: Bundle?) {
@@ -31,17 +34,19 @@ class MainActivity : Activity() {
         }
         fun label(t: String) = TextView(this).apply { text = t; textSize = 14f; setPadding(0, pad / 2, 0, 0) }
 
-        root.addView(TextView(this).apply { text = "Thai Live Subs"; textSize = 26f })
-        root.addView(label("Google Cloud API key (Speech-to-Text + Translation enabled)"))
-        keyInput = EditText(this).apply {
-            setText(prefs.getString("key", ""))
-            inputType = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_VARIATION_PASSWORD
-            hint = "API key"
-        }
-        root.addView(keyInput, ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT)
-        root.addView(label("Subtitle language code (en, ru, uz, es ...)"))
+        root.addView(TextView(this).apply { text = "Thai Live Subs (offline)"; textSize = 26f })
+        root.addView(label("Subtitle language code: en, ru, es, zh, ko ... (Uzbek is not available offline)"))
         langInput = EditText(this).apply { setText(prefs.getString("lang", "en")) }
         root.addView(langInput, ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT)
+
+        root.addView(label("Thai speech model (downloaded once)"))
+        val group = RadioGroup(this)
+        rBase = RadioButton(this).apply { text = "Base: 60 MB, faster, rougher Thai"; id = View.generateViewId() }
+        rSmall = RadioButton(this).apply { text = "Small: 180 MB, better Thai, slower"; id = View.generateViewId() }
+        group.addView(rBase)
+        group.addView(rSmall)
+        if (prefs.getString("model", "base") == "small") rSmall.isChecked = true else rBase.isChecked = true
+        root.addView(group)
 
         root.addView(Button(this).apply {
             text = "Start subtitles"
@@ -54,8 +59,8 @@ class MainActivity : Activity() {
             }
         })
         root.addView(label(
-            "How to use: tap Start, allow the permissions, then open Instagram Live. " +
-            "Thai speech will be translated into subtitles on top of the screen."
+            "How to use: tap Start, allow the permissions, wait for the models to download " +
+            "(first time only, use Wi-Fi), then open Instagram Live. Subtitles appear over the screen."
         ))
         setContentView(root)
     }
@@ -63,10 +68,9 @@ class MainActivity : Activity() {
     private fun toast(s: String) = Toast.makeText(this, s, Toast.LENGTH_LONG).show()
 
     private fun start() {
-        val key = keyInput.text.toString().trim()
-        val lang = langInput.text.toString().trim().ifEmpty { "en" }
-        if (key.isEmpty()) { toast("Enter your API key first"); return }
-        prefs.edit().putString("key", key).putString("lang", lang).apply()
+        val lang = langInput.text.toString().trim().lowercase().ifEmpty { "en" }
+        val model = if (rSmall.isChecked) "small" else "base"
+        prefs.edit().putString("lang", lang).putString("model", model).apply()
 
         if (!Settings.canDrawOverlays(this)) {
             toast("Allow 'Display over other apps', then tap Start again")
@@ -97,10 +101,10 @@ class MainActivity : Activity() {
                     .setAction(CaptureService.ACTION_START)
                     .putExtra("code", resultCode)
                     .putExtra("data", data)
-                    .putExtra("key", prefs.getString("key", ""))
                     .putExtra("lang", prefs.getString("lang", "en"))
+                    .putExtra("model", prefs.getString("model", "base"))
                 startForegroundService(i)
-                toast("Subtitles started. Open Instagram Live!")
+                toast("Started. Open Instagram Live!")
             } else toast("Screen capture permission was denied")
         }
     }

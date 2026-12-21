@@ -18,16 +18,25 @@ import android.media.projection.MediaProjectionManager
 import android.os.Handler
 import android.os.IBinder
 import android.os.Looper
-import android.util.Base64
+import android.text.SpannableStringBuilder
+import android.text.Spanned
+import android.text.style.ForegroundColorSpan
+import android.text.style.RelativeSizeSpan
 import android.view.Gravity
 import android.view.WindowManager
 import android.widget.TextView
-import org.json.JSONObject
-import java.io.ByteArrayOutputStream
+import com.google.android.gms.tasks.Tasks
+import com.google.mlkit.common.model.DownloadConditions
+import com.google.mlkit.nl.translate.TranslateLanguage
+import com.google.mlkit.nl.translate.Translation
+import com.google.mlkit.nl.translate.Translator
+import com.google.mlkit.nl.translate.TranslatorOptions
+import java.io.File
 import java.net.HttpURLConnection
 import java.net.URL
-import java.net.URLEncoder
 import java.util.concurrent.Executors
+import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicReference
 import kotlin.math.sqrt
 
 class CaptureService : Service() {
@@ -35,17 +44,22 @@ class CaptureService : Service() {
         const val ACTION_START = "start"
         const val ACTION_STOP = "stop"
         private const val RATE = 16000
-        private const val CHUNK_SECONDS = 4
+        private const val CHUNK_SECONDS = 6
         private const val SILENCE_RMS = 250.0
+        private const val MODEL_URL = "https://huggingface.co/ggerganov/whisper.cpp/resolve/main/"
     }
 
     private val main = Handler(Looper.getMainLooper())
-    private val worker = Executors.newSingleThreadExecutor() // keeps subtitles in order
+    private val worker = Executors.newSingleThreadExecutor()
     private var projection: MediaProjection? = null
     private var record: AudioRecord? = null
-    @Volatile private var running = false
     private var overlay: TextView? = null
-    private val lines = ArrayDeque<String>()
+    private var translator: Translator? = null
+    private val pending = AtomicReference<ShortArray?>(null)
+    @Volatile private var running = false
+    @Volatile private var ready = false
+    @Volatile private var whisperCtx = 0L
+    private var lastText = ""
 
     override fun onBind(intent: Intent?): IBinder? = null
 
@@ -64,8 +78,8 @@ class CaptureService : Service() {
 
         val code = intent.getIntExtra("code", 0)
         val data = intent.getParcelableExtra<Intent>("data") ?: run { stopSelf(); return START_NOT_STICKY }
-        val key = intent.getStringExtra("key") ?: ""
         val lang = intent.getStringExtra("lang") ?: "en"
+        val model = intent.getStringExtra("model") ?: "base"
 
         val mpm = getSystemService(Context.MEDIA_PROJECTION_SERVICE) as MediaProjectionManager
         projection = mpm.getMediaProjection(code, data)
@@ -73,9 +87,11 @@ class CaptureService : Service() {
             override fun onStop() { stopSelf() }
         }, main)
 
+        running = true
         showOverlay()
-        setSubtitle("Listening...")
-        startCapture(key, lang)
+        status("Starting...")
+        prepare(model, lang)
+        startCapture()
         return START_NOT_STICKY
     }
 
@@ -103,15 +119,91 @@ class CaptureService : Service() {
         overlay = tv
     }
 
-    private fun setSubtitle(text: String) {
+    private fun status(text: String) {
+        main.post { overlay?.text = text }
+    }
+
+    private fun showPair(thai: String, translated: String?) {
         main.post {
-            lines.addLast(text)
-            while (lines.size > 2) lines.removeFirst()
-            overlay?.text = lines.joinToString("\n")
+            val sb = SpannableStringBuilder()
+            if (translated == null) {
+                sb.append(thai)
+            } else {
+                sb.append(thai)
+                sb.setSpan(RelativeSizeSpan(0.7f), 0, thai.length, Spanned.SPAN_EXCLUSIVE_EXCLUSIVE)
+                sb.setSpan(ForegroundColorSpan(Color.LTGRAY), 0, thai.length, Spanned.SPAN_EXCLUSIVE_EXCLUSIVE)
+                sb.append("\n").append(translated)
+            }
+            overlay?.text = sb
         }
     }
 
-    private fun startCapture(key: String, lang: String) {
+    private fun prepare(model: String, lang: String) {
+        Thread {
+            try {
+                val name = "ggml-$model-q5_1.bin"
+                val file = File(filesDir, name)
+                if (!file.exists() || file.length() < 10_000_000L) download(MODEL_URL + name, file)
+                status("Loading speech model...")
+                val ctx = Whisper.nativeLoad(file.absolutePath)
+                if (ctx == 0L) { file.delete(); throw Exception("Could not load the speech model") }
+                whisperCtx = ctx
+                if (lang != "th") {
+                    val target = TranslateLanguage.fromLanguageTag(lang)
+                        ?: throw Exception("Language '$lang' is not supported offline")
+                    val t = Translation.getClient(
+                        TranslatorOptions.Builder()
+                            .setSourceLanguage(TranslateLanguage.THAI)
+                            .setTargetLanguage(target)
+                            .build()
+                    )
+                    translator = t
+                    status("Downloading translation model...")
+                    Tasks.await(t.downloadModelIfNeeded(DownloadConditions.Builder().build()))
+                }
+                if (!running) return@Thread
+                ready = true
+                status("Listening...")
+            } catch (e: Exception) {
+                status("Error: ${e.message}")
+            }
+        }.start()
+    }
+
+    private fun download(url: String, dest: File) {
+        val tmp = File(dest.path + ".part")
+        val c = URL(url).openConnection() as HttpURLConnection
+        c.connectTimeout = 15000
+        c.readTimeout = 60000
+        c.setRequestProperty("User-Agent", "ThaiLiveSubs")
+        if (c.responseCode !in 200..299) throw Exception("Download failed (${c.responseCode})")
+        val total = c.contentLengthLong
+        var done = 0L
+        var lastPct = -1
+        c.inputStream.use { input ->
+            tmp.outputStream().use { out ->
+                val buf = ByteArray(65536)
+                while (running) {
+                    val n = input.read(buf)
+                    if (n < 0) break
+                    out.write(buf, 0, n)
+                    done += n
+                    if (total > 0) {
+                        val pct = (done * 100 / total).toInt()
+                        if (pct != lastPct && pct % 2 == 0) {
+                            lastPct = pct
+                            status("Downloading speech model... $pct%")
+                        }
+                    }
+                }
+            }
+        }
+        if (!running) { tmp.delete(); throw Exception("Stopped") }
+        if (total > 0 && done < total) { tmp.delete(); throw Exception("Download incomplete, try again") }
+        if (!tmp.renameTo(dest)) throw Exception("Could not save the model")
+    }
+
+    private fun startCapture() {
         val config = AudioPlaybackCaptureConfiguration.Builder(projection!!)
             .addMatchingUsage(AudioAttributes.USAGE_MEDIA)
             .addMatchingUsage(AudioAttributes.USAGE_GAME)
@@ -129,90 +221,76 @@ class CaptureService : Service() {
             .setAudioPlaybackCaptureConfig(config)
             .build()
         record = rec
-        running = true
         rec.startRecording()
 
         Thread {
             val buf = ShortArray(RATE / 5)
-            val chunk = ByteArrayOutputStream()
-            var sumSq = 0.0
-            var count = 0L
             val chunkSamples = RATE * CHUNK_SECONDS
+            var chunk = ShortArray(chunkSamples)
+            var filled = 0
+            var sumSq = 0.0
             while (running) {
                 val n = rec.read(buf, 0, buf.size)
                 if (n <= 0) continue
                 for (i in 0 until n) {
-                    val s = buf[i].toInt()
-                    chunk.write(s and 0xff); chunk.write((s shr 8) and 0xff)
-                    sumSq += (s * s).toDouble()
+                    if (filled < chunkSamples) {
+                        chunk[filled++] = buf[i]
+                        sumSq += buf[i].toDouble() * buf[i].toDouble()
+                    }
                 }
-                count += n
-                if (count >= chunkSamples) {
-                    val rms = sqrt(sumSq / count)
-                    val pcm = chunk.toByteArray()
-                    chunk.reset(); sumSq = 0.0; count = 0
-                    if (rms > SILENCE_RMS) worker.execute { process(pcm, key, lang) }
+                if (filled >= chunkSamples) {
+                    val rms = sqrt(sumSq / filled)
+                    if (ready && rms > SILENCE_RMS) {
+                        pending.set(chunk)
+                        worker.execute {
+                            val c = pending.getAndSet(null)
+                            if (c != null) process(c)
+                        }
+                    }
+                    chunk = ShortArray(chunkSamples)
+                    filled = 0
+                    sumSq = 0.0
                 }
             }
         }.start()
     }
 
-    private fun process(pcm: ByteArray, key: String, lang: String) {
+    private fun process(chunk: ShortArray) {
+        if (!ready || whisperCtx == 0L) return
         try {
-            val thai = speechToText(pcm, key)
-            if (thai.isBlank()) return
-            val out = if (lang == "th") thai else translate(thai, key, lang)
-            setSubtitle(out)
+            val audio = FloatArray(chunk.size) { chunk[it] / 32768f }
+            val bytes = Whisper.nativeRun(whisperCtx, audio, 4)
+            val thai = String(bytes, Charsets.UTF_8).trim()
+            if (thai.isEmpty() || thai == lastText) return
+            if ((thai.startsWith("[") && thai.endsWith("]")) || (thai.startsWith("(") && thai.endsWith(")"))) return
+            lastText = thai
+            val t = translator
+            if (t == null) {
+                showPair(thai, null)
+            } else {
+                val translated = Tasks.await(t.translate(thai))
+                showPair(thai, translated)
+            }
         } catch (e: Exception) {
-            setSubtitle("Error: ${e.message}")
+            status("Error: ${e.message}")
         }
-    }
-
-    private fun post(url: String, contentType: String, body: String): String {
-        val c = URL(url).openConnection() as HttpURLConnection
-        c.requestMethod = "POST"
-        c.connectTimeout = 10000; c.readTimeout = 20000
-        c.doOutput = true
-        c.setRequestProperty("Content-Type", contentType)
-        c.outputStream.use { it.write(body.toByteArray()) }
-        val stream = if (c.responseCode in 200..299) c.inputStream else c.errorStream
-        val text = stream.bufferedReader().readText()
-        if (c.responseCode !in 200..299) {
-            val msg = try { JSONObject(text).getJSONObject("error").getString("message") } catch (e: Exception) { text.take(120) }
-            throw Exception(msg)
-        }
-        return text
-    }
-
-    private fun speechToText(pcm: ByteArray, key: String): String {
-        val body = JSONObject()
-            .put("config", JSONObject()
-                .put("encoding", "LINEAR16")
-                .put("sampleRateHertz", RATE)
-                .put("languageCode", "th-TH"))
-            .put("audio", JSONObject().put("content", Base64.encodeToString(pcm, Base64.NO_WRAP)))
-        val res = JSONObject(post("https://speech.googleapis.com/v1/speech:recognize?key=$key", "application/json", body.toString()))
-        val results = res.optJSONArray("results") ?: return ""
-        val sb = StringBuilder()
-        for (i in 0 until results.length()) {
-            sb.append(results.getJSONObject(i).getJSONArray("alternatives").getJSONObject(0).getString("transcript")).append(' ')
-        }
-        return sb.toString().trim()
-    }
-
-    private fun translate(text: String, key: String, lang: String): String {
-        val form = "q=" + URLEncoder.encode(text, "UTF-8") + "&source=th&target=" + lang + "&format=text"
-        val res = JSONObject(post("https://translation.googleapis.com/language/translate/v2?key=$key", "application/x-www-form-urlencoded", form))
-        return res.getJSONObject("data").getJSONArray("translations").getJSONObject(0).getString("translatedText")
     }
 
     override fun onDestroy() {
         running = false
+        ready = false
         try { record?.stop(); record?.release() } catch (_: Exception) {}
         try { projection?.stop() } catch (_: Exception) {}
         overlay?.let { (getSystemService(WINDOW_SERVICE) as WindowManager).removeView(it) }
         overlay = null
-        worker.shutdownNow()
+        try { translator?.close() } catch (_: Exception) {}
+        worker.shutdown()
+        val ctx = whisperCtx
+        whisperCtx = 0L
+        Thread {
+            try { worker.awaitTermination(60, TimeUnit.SECONDS) } catch (_: Exception) {}
+            if (ctx != 0L) Whisper.nativeFree(ctx)
+        }.start()
         super.onDestroy()
     }
 }
